@@ -20,6 +20,7 @@ import useWakeHint, { WAKE_MESSAGE } from '../components/ui/useWakeHint'
 import { AXIS_PROPS, GRID_PROPS } from '../utils/chartStyles'
 import { useRegisterPageContext } from '../context/PageContext'
 import { useDataRefresh } from '../utils/dataEvents'
+import { cleanDescription } from '../utils/cleanDescription'
 import { getCategoryBadgeClasses, getCategoryColor } from '../utils/categories'
 
 const getGreeting = () => {
@@ -378,7 +379,7 @@ export default function Dashboard() {
                         <div className="flex min-w-0 items-center gap-3 md:contents">
                           <span className={`w-fit max-w-[130px] shrink-0 truncate rounded-full px-2.5 py-1 text-xs font-medium ${getCategoryBadgeClasses(t.category, dark)}`}>{t.category}</span>
                           <div className="min-w-0">
-                            <p className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">{t.description || t.category}</p>
+                            <p title={t.description || undefined} className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">{cleanDescription(t.description) || t.category || 'Imported transaction'}</p>
                             <p className="text-xs text-gray-400 md:hidden">{fmtDate(t.date)}</p>
                           </div>
                         </div>
@@ -396,7 +397,7 @@ export default function Dashboard() {
                           <button
                             type="button"
                             onClick={() => { setDeleteError(''); setToDelete(t) }}
-                            aria-label={`Delete ${t.description || t.category}`}
+                            aria-label={`Delete ${t.description || t.category || 'Imported transaction'}`}
                             className="vl-focus flex h-9 w-9 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10"
                           >
                             <Icon name="trash" size={16} />

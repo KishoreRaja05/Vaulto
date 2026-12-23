@@ -10,6 +10,8 @@ import SegmentedControl from './ui/SegmentedControl'
 import Icon from './ui/Icon'
 import { useToast } from './ui/Toast'
 import { DEFAULT_CATEGORIES } from '../utils/categories'
+import { cleanDescription, normalizePayee } from '../utils/cleanDescription'
+import { categorizeByRules } from '../utils/categorizeRules'
 import {
   FIELDS, SAMPLE_CSV, buildRowsFromMatrix, buildRowsFromServer, dedupeKey, detectMapping,
   parseCsv, parseSpreadsheet, splitHeader, validateRow,
@@ -20,6 +22,14 @@ const ACCEPTED = ['.csv', '.xlsx', '.pdf', '.png', '.jpg', '.jpeg']
 const CHUNK = 100
 const PAGE_SIZE = 100
 const STEPS = ['Upload', 'Map columns', 'Review', 'Done']
+const ML_ENABLED = import.meta.env.VITE_ENABLE_ML_CATEGORIZE === 'true'
+const ML_TIMEOUT_MS = 4000
+const ML_ROW_LIMIT = 20
+const SOURCE_TOOLTIP = {
+  saved: 'Suggested from saved payee',
+  rules: 'Suggested from rules',
+  ai: 'Suggested by AI',
+}
 
 const ext = (name) => String(name || '').toLowerCase().slice(String(name || '').lastIndexOf('.'))
 const money = (v) => `Rs. ${Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -61,12 +71,13 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
   const [showWakeHint, setShowWakeHint] = useState(false)
   const [sheet, setSheet] = useState(null) // { headers, rows }
   const [mapping, setMapping] = useState({})
-  const [options, setOptions] = useState({ defaultType: 'expense', dateOrder: 'DMY' })
+  const [options, setOptions] = useState({ defaultType: 'unknown', dateOrder: 'DMY' })
   const [rows, setRows] = useState([])
   const [warnings, setWarnings] = useState([])
   const [view, setView] = useState('all')
   const [shown, setShown] = useState(PAGE_SIZE)
   const [customCategories, setCustomCategories] = useState([])
+  const [payeeMap, setPayeeMap] = useState({})
   const [importing, setImporting] = useState(false)
   const [progress, setProgress] = useState({ done: 0, total: 0 })
   const [importError, setImportError] = useState('')
@@ -76,8 +87,10 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
 
   const reset = () => {
     setStep(0); setFile(null); setDragging(false); setParsing(false); setParseError('')
-    setShowWakeHint(false); setSheet(null); setMapping({}); setRows([]); setWarnings([])
-    setView('all'); setShown(PAGE_SIZE); setImporting(false); setProgress({ done: 0, total: 0 })
+    setShowWakeHint(false); setSheet(null); setMapping({}); setOptions({ defaultType: 'unknown', dateOrder: 'DMY' })
+    setRows([]); setWarnings([])
+    setView('all'); setShown(PAGE_SIZE); setCustomCategories([]); setPayeeMap({})
+    setImporting(false); setProgress({ done: 0, total: 0 })
     setImportError(''); setResult(null); setUndoing(false); setServerFlow(false)
     if (wakeTimerRef.current) clearTimeout(wakeTimerRef.current)
   }
@@ -92,11 +105,23 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
   useEffect(() => {
     if (!open) return undefined
     let alive = true
-    Promise.all(['expense', 'income'].map((type) => api.get('/categories', { params: { type } }).catch(() => null)))
+    Promise.all([
+      ...['expense', 'income'].map((type) => api.get('/categories', { params: { type } }).catch(() => null)),
+      api.get('/payee-categories').catch(() => null),
+    ])
       .then((responses) => {
         if (!alive) return
-        const names = responses.flatMap((r) => (Array.isArray(r?.data?.custom) ? r.data.custom.map((c) => c.name) : []))
+        const names = responses.slice(0, 2).flatMap((r) => (Array.isArray(r?.data?.custom) ? r.data.custom.map((c) => c.name) : []))
         setCustomCategories(names)
+        const map = {}
+        const mappings = responses[2]?.data
+        if (Array.isArray(mappings)) {
+          mappings.forEach((m) => {
+            const key = normalizePayee(m?.payee)
+            if (key && m.category && String(m.category).toLowerCase() !== 'other') map[key] = m.category
+          })
+        }
+        setPayeeMap(map)
       })
     return () => { alive = false }
   }, [open])
@@ -111,6 +136,70 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
     canonicalCategories: new Map(categoryList.map((n) => [n.toLowerCase(), n])),
     existingKeys: new Set(existingTransactions.map((t) => dedupeKey(String(t.date || '').slice(0, 10), t.amount, t.type, t.description))),
   }), [categoryList, existingTransactions])
+
+  // Saved payee -> rules -> ML -> Other, applied after rows are built. Runs on
+  // both the browser parser and the server parser paths.
+  const applySuggestions = async (built) => {
+    const mlByPayee = new Map()
+    if (ML_ENABLED) {
+      const pending = new Map()
+      built.forEach((row) => {
+        if (row.category !== 'Other' || row.categoryEdited) return
+        const payee = row.payee || cleanDescription(row.description)
+        const key = normalizePayee(payee)
+        const saved = payeeMap[key]
+        if (saved && categoryList.includes(saved) && String(saved).toLowerCase() !== 'other') return
+        if (key && !pending.has(key)) pending.set(key, payee)
+      })
+      const keys = Array.from(pending.keys()).slice(0, ML_ROW_LIMIT)
+      if (keys.length) {
+        const settled = await Promise.allSettled(keys.map((key) => {
+          const controller = new AbortController()
+          const timer = setTimeout(() => controller.abort(), ML_TIMEOUT_MS)
+          return api.post('/ml/categorize', { description: pending.get(key) }, { signal: controller.signal })
+            .then((res) => res.data || {})
+            .finally(() => clearTimeout(timer))
+        }))
+        settled.forEach((result, i) => {
+          const data = result.status === 'fulfilled' ? result.value : {}
+          const category = categoryList.includes(data.category) ? data.category : null
+          if (category && Number(data.confidence) >= 0.6) mlByPayee.set(keys[i], category)
+        })
+      }
+    }
+
+    setRows((prev) => prev.map((row) => {
+      if (row.categoryEdited) return row
+      const payee = row.payee || cleanDescription(row.description)
+      const key = normalizePayee(payee)
+      // Blanked OCR descriptions have no payee: leave them as Other and skip ML.
+      if (!key) return row
+      if (row.categorySource !== 'rules' && row.category !== 'Other') return row
+
+      let category = null
+      let source = null
+      const saved = payeeMap[key]
+      if (saved && categoryList.includes(saved) && String(saved).toLowerCase() !== 'other') {
+        category = saved
+        source = 'saved'
+      } else {
+        const rules = categorizeByRules(payee, row.type)
+        if (rules && categoryList.includes(rules)) {
+          category = rules
+          source = 'rules'
+        } else if (mlByPayee.has(key)) {
+          category = mlByPayee.get(key)
+          source = 'ai'
+        }
+      }
+      return validateRow({
+        ...row,
+        category: category || 'Other',
+        suggestedCategory: category || 'Other',
+        categorySource: source,
+      }, ctx)
+    }))
+  }
 
   // ---------- step 0: upload ----------
 
@@ -152,11 +241,11 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
           setParseError('No data rows found. Check that the first row contains column names.')
           return
         }
-        const detected = detectMapping(parsed.headers)
+        const detected = detectMapping(parsed.headers, parsed.rows)
         const hasNegative = detected.amount != null && parsed.rows.some((r) => String(r[detected.amount] ?? '').trim().startsWith('-'))
         setSheet(parsed)
         setMapping(detected)
-        setOptions((o) => ({ ...o, defaultType: hasNegative ? 'sign' : 'expense' }))
+        setOptions((o) => ({ ...o, defaultType: hasNegative ? 'sign' : 'unknown' }))
         setServerFlow(false)
         setStep(1)
       } else {
@@ -168,7 +257,9 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
         const res = await api.post('/import/parse', formData)
         const data = res.data || {}
         setWarnings(Array.isArray(data.warnings) ? data.warnings.map(String) : [])
-        setRows(buildRowsFromServer(Array.isArray(data.transactions) ? data.transactions : [], ctx))
+        const built = buildRowsFromServer(Array.isArray(data.transactions) ? data.transactions : [], ctx)
+        setRows(built)
+        applySuggestions(built)
         setShown(PAGE_SIZE)
         setStep(2)
       }
@@ -195,7 +286,9 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
   const mappingReady = mapping.date != null && (mapping.amount != null || mapping.debit != null || mapping.credit != null)
 
   const applyMapping = () => {
-    setRows(buildRowsFromMatrix(sheet.rows, mapping, options, ctx))
+    const built = buildRowsFromMatrix(sheet.rows, mapping, options, ctx)
+    setRows(built)
+    applySuggestions(built)
     setWarnings([])
     setShown(PAGE_SIZE)
     setView('all')
@@ -206,12 +299,32 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
 
   const updateRow = (key, patch) => setRows((prev) => prev.map((row) => {
     if (row.key !== key) return row
-    const next = validateRow({ ...row, ...patch }, ctx)
+    const changes = { ...patch }
+    if ('category' in patch) {
+      changes.categoryEdited = true
+      changes.categorySource = null
+    }
+    if ('type' in patch) changes.typeUnverified = false
+    if ('description' in patch) {
+      const text = String(patch.description ?? '')
+      changes.description = text
+      changes.rawDescription = text
+      changes.payee = cleanDescription(text)
+    }
+    const next = validateRow({ ...row, ...changes }, ctx)
     next.checked = next.errors.length ? false : (patch.checked ?? row.checked)
     return next
   }))
 
   const removeRow = (key) => setRows((prev) => prev.filter((r) => r.key !== key))
+
+  // Opening a Type dropdown counts as a review; the bulk action clears the rest.
+  const confirmType = (key) => setRows((prev) => prev.map((r) => (
+    r.key === key && r.typeUnverified ? validateRow({ ...r, typeUnverified: false }, ctx) : r
+  )))
+  const confirmAllTypes = () => setRows((prev) => prev.map((r) => (
+    r.typeUnverified ? validateRow({ ...r, typeUnverified: false }, ctx) : r
+  )))
 
   const counts = useMemo(() => {
     const attention = rows.filter((r) => r.errors.length || r.warnings.length || r.duplicate).length
@@ -250,13 +363,26 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
         const chunk = selected.slice(i, i + CHUNK)
         await api.post('/transactions/bulk', {
           transactions: chunk.map((r) => ({
-            date: r.date, description: r.description, amount: Number(r.amount), type: r.type, category: r.category,
+            date: r.date, description: r.description || '', amount: Number(r.amount), type: r.type, category: r.category,
           })),
         })
         inserted += chunk.length
         const done = new Set(chunk.map((r) => r.key))
         setRows((prev) => prev.filter((r) => !done.has(r.key)))
         setProgress({ done: inserted, total: selected.length })
+      }
+
+      // Learn only from imported rows with a non-Other category. Blanked OCR
+      // descriptions have no payee, so they never produce a saved mapping.
+      // Normalise and dedupe by payee (last row wins), then send one batch request.
+      const byPayee = new Map()
+      selected.forEach((r) => {
+        const payee = normalizePayee(r.payee || cleanDescription(r.description))
+        if (!payee || !r.category || String(r.category).toLowerCase() === 'other') return
+        byPayee.set(payee, { payee, category: r.category })
+      })
+      if (byPayee.size) {
+        try { await api.post('/payee-categories', Array.from(byPayee.values())) } catch { /* learning is optional */ }
       }
     } catch (err) {
       console.error(err)
@@ -439,7 +565,8 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
                 value={options.defaultType}
                 onChange={(v) => setOptions((o) => ({ ...o, defaultType: v }))}
                 options={[
-                  { value: 'sign', label: 'Negative = expense, positive = income' },
+                  { value: 'unknown', label: 'Needs attention (no default)' },
+                  { value: 'sign', label: 'Negative = expense, positive needs review' },
                   { value: 'expense', label: 'Treat every row as an expense' },
                   { value: 'income', label: 'Treat every row as income' },
                 ]}
@@ -492,6 +619,11 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
             <div className="ml-auto flex items-center gap-2">
               {rows.some((r) => r.warnings.includes('Unknown category')) && (
                 <Button size="sm" variant="secondary" onClick={fixUnknownCategories}>Set unknown categories to Other</Button>
+              )}
+              {rows.some((r) => r.typeUnverified) && (
+                <Button size="sm" variant="secondary" onClick={confirmAllTypes}>
+                  Confirm types ({rows.filter((r) => r.typeUnverified).length})
+                </Button>
               )}
               <SegmentedControl
                 aria-label="Row filter"
@@ -551,16 +683,35 @@ export default function ImportModal({ open, onClose, onImported, onUndone, exist
                             <DatePicker aria-label={`Date, row ${row.line}`} value={row.date} onChange={(v) => updateRow(row.key, { date: v })} invalid={!row.date} className="h-9 text-xs" />
                           </td>
                           <td className="px-2 py-2 align-top">
-                            <Input aria-label={`Description, row ${row.line}`} value={row.description} maxLength={200} onChange={(e) => updateRow(row.key, { description: e.target.value })} className="h-9 text-xs" />
+                            <Input
+                              aria-label={`Description, row ${row.line}`}
+                              value={row.payee || row.description}
+                              title={row.rawDescription && row.rawDescription !== (row.payee || row.description) ? `Original: ${row.rawDescription}` : undefined}
+                              maxLength={200}
+                              onChange={(e) => updateRow(row.key, { description: e.target.value })}
+                              className="h-9 text-xs"
+                            />
                           </td>
                           <td className="px-2 py-2 align-top">
                             <Input aria-label={`Amount, row ${row.line}`} type="number" min="0" step="0.01" value={row.amount} onChange={(e) => updateRow(row.key, { amount: e.target.value })} aria-invalid={bad && row.errors.some((m) => /amount/i.test(m)) ? true : undefined} className="tabular h-9 text-xs" />
                           </td>
                           <td className="px-2 py-2 align-top">
-                            <Select aria-label={`Type, row ${row.line}`} value={row.type} onChange={(v) => updateRow(row.key, { type: v })} options={[{ value: 'expense', label: 'Expense' }, { value: 'income', label: 'Income' }]} className="h-9 text-xs" />
+                            <div
+                              onClickCapture={() => confirmType(row.key)}
+                              onKeyDownCapture={(e) => { if (['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(e.key)) confirmType(row.key) }}
+                            >
+                              <Select aria-label={`Type, row ${row.line}`} value={row.type} onChange={(v) => updateRow(row.key, { type: v })} options={[{ value: 'expense', label: 'Expense' }, { value: 'income', label: 'Income' }]} className="h-9 text-xs" />
+                            </div>
                           </td>
                           <td className="px-2 py-2 align-top">
-                            <Select aria-label={`Category, row ${row.line}`} value={row.category} onChange={(v) => updateRow(row.key, { category: v })} options={catOptions} className="h-9 text-xs" />
+                            <div className="flex items-center gap-1.5">
+                              <Select aria-label={`Category, row ${row.line}`} value={row.category} onChange={(v) => updateRow(row.key, { category: v })} options={catOptions} className="h-9 min-w-0 flex-1 text-xs" />
+                              {row.categorySource && (
+                                <span title={SOURCE_TOOLTIP[row.categorySource]} aria-label={SOURCE_TOOLTIP[row.categorySource]} className="flex h-8 w-6 shrink-0 items-center justify-center text-indigo-500 dark:text-indigo-400">
+                                  <Icon name="sparkle" size={14} />
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="px-2 py-2 align-top">
                             <div className="flex flex-wrap gap-1 pt-1.5">

@@ -201,16 +201,13 @@ const forwardToAiService = async (file) => {
         err.clientMessage = 'Daily import limit reached. Try again tomorrow.'
         throw err
       }
-      if (response.status === 401 || response.status >= 500) {
-        const detail = (payload && (payload.detail || payload.message)) || ''
-        const err = new Error('AI_PARSE_UNAVAILABLE')
-        err.statusCode = 503
-        err.clientMessage = detail ? `Import service error: ${detail}` : 'Import service unavailable'
-        throw err
-      }
+      // Surface the real AI response so a fast failure is diagnosable from the UI.
+      const detail = (payload && (payload.detail || payload.message)) || text || ''
       const err = new Error('AI_PARSE_UNAVAILABLE')
       err.statusCode = 503
-      err.clientMessage = 'Import service unavailable'
+      err.clientMessage = `Import service error: AI returned HTTP ${response.status}${
+        detail ? ` — ${String(detail).slice(0, 200)}` : ''
+      }`
       throw err
     }
     return payload || { transactions: [], warnings: [] }
@@ -221,12 +218,12 @@ const forwardToAiService = async (file) => {
     if (err.name === 'AbortError') {
       const timeoutErr = new Error('AI_PARSE_TIMEOUT')
       timeoutErr.statusCode = 503
-      timeoutErr.clientMessage = 'Import service unavailable'
+      timeoutErr.clientMessage = `Import service error: AI request timed out after ${Math.round(AI_PARSE_TIMEOUT_MS / 1000)}s`
       throw timeoutErr
     }
     const wrapped = new Error('AI_PARSE_REQUEST_FAILED')
     wrapped.statusCode = 503
-    wrapped.clientMessage = 'Import service unavailable'
+    wrapped.clientMessage = `Import service error: ${code}`
     throw wrapped
   } finally {
     clearTimeout(timeout)

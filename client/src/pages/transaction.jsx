@@ -24,6 +24,7 @@ import useWakeHint, { WAKE_MESSAGE } from '../components/ui/useWakeHint'
 import { useTheme } from '../context/ThemeContext'
 import { useRegisterPageContext } from '../context/PageContext'
 import { useDataRefresh } from '../utils/dataEvents'
+import { cleanDescription } from '../utils/cleanDescription'
 import { DEFAULT_CATEGORIES, sameCategory, getCategoryBadgeClasses, getCategoryColor } from '../utils/categories'
 import { DATE_RANGE_OPTIONS, getDateBounds, getAppliedFilterMeta } from '../utils/exportTransactions'
 
@@ -242,7 +243,7 @@ export default function Transaction() {
     if (dateBounds.invalid) return []
     const rows = transactions.filter((item) => {
       if (search) {
-        const haystack = `${item.description || ''} ${item.category || ''}`.toLowerCase()
+        const haystack = `${item.description || ''} ${cleanDescription(item.description)} ${item.category || ''}`.toLowerCase()
         if (!haystack.includes(search)) return false
       }
       if (typeFilter !== 'all' && item.type !== typeFilter) return false
@@ -624,7 +625,7 @@ export default function Transaction() {
                                 {t.category}
                               </span>
                               <div className="min-w-0">
-                                <p className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">{t.description || t.category}</p>
+                                <p title={t.description || undefined} className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">{cleanDescription(t.description) || t.category || 'Imported transaction'}</p>
                                 <p className="text-xs text-gray-400 md:hidden">{formatDate(t.date)}</p>
                               </div>
                             </div>
@@ -640,7 +641,7 @@ export default function Transaction() {
                                 <button
                                   type="button"
                                   onClick={() => openEdit(t)}
-                                  aria-label={`Edit ${t.description || t.category}`}
+                                  aria-label={`Edit ${t.description || t.category || 'Imported transaction'}`}
                                   className="vl-focus flex h-9 w-9 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-500/15"
                                 >
                                   <Icon name="edit" size={16} />
@@ -648,7 +649,7 @@ export default function Transaction() {
                                 <button
                                   type="button"
                                   onClick={() => { setTransactionDeleteError(''); setTransactionToDelete(t) }}
-                                  aria-label={`Delete ${t.description || t.category}`}
+                                  aria-label={`Delete ${t.description || t.category || 'Imported transaction'}`}
                                   className="vl-focus flex h-9 w-9 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10"
                                 >
                                   <Icon name="trash" size={16} />

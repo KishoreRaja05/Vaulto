@@ -1,6 +1,9 @@
 // Pure helpers for the import flow: parse CSV / XLSX in the browser, detect
 // columns, clean values, validate rows. No React in here so it is easy to test.
 
+import { cleanDescription } from './cleanDescription'
+import { categorizeByRules } from './categorizeRules'
+
 // pandas / spreadsheet exports write missing cells as "nan", "NaN", "null"...
 const BLANKS = new Set(['', 'nan', 'null', 'none', 'n/a', 'na', 'undefined', 'nat', '-', '--'])
 
@@ -112,13 +115,45 @@ const PATTERNS = [
   ['description', /desc|narration|particular|detail|memo|note|merchant|payee|remark|reference|name/i],
 ]
 
-export function detectMapping(headers) {
+const DESC_HEADER_RE = /desc|narration|particular|detail|memo|note|merchant|payee|remark|reference|name/i
+
+export function detectMapping(headers, rows = []) {
   const mapping = {}
   const used = new Set()
   PATTERNS.forEach(([field, re]) => {
+    if (field === 'description') return // chosen from values below
     const idx = headers.findIndex((h, i) => !used.has(i) && re.test(h))
     if (idx !== -1) { mapping[field] = idx; used.add(idx) }
   })
+
+  // Statement exports often have an ID/reference column that looks textual but
+  // holds only hex IDs or timestamps. Score sample values so the real UPI/NEFT
+  // narration wins even when the header name is unhelpful.
+  const sample = (Array.isArray(rows) ? rows : []).slice(0, 25)
+  const valuesFor = (i) => sample.map((r) => cleanText(r?.[i])).filter(Boolean)
+  const scored = headers.map((h, i) => {
+    if (used.has(i)) return { i, score: -Infinity }
+    const values = valuesFor(i)
+    if (!values.length) return { i, score: 0 }
+    const narrationHits = values.filter(hasNarrationMarker).length
+    const junkHits = values.filter(looksLikeIdOrTimestamp).length
+    const headerHint = /desc|narration|particular|detail|memo|payee|remark/i.test(h) ? 2 : 0
+    const headerPenalty = /\b(?:id|ref|time|timestamp|code|no)\b/i.test(h) ? -2 : 0
+    return {
+      i,
+      score: (narrationHits / values.length) * 10 - (junkHits / values.length) * 8
+        + headerHint + headerPenalty + Math.min(values.length, 5) / 20,
+    }
+  })
+  scored.sort((a, b) => b.score - a.score)
+  if (scored[0] && scored[0].score >= 1) {
+    mapping.description = scored[0].i
+    used.add(scored[0].i)
+  } else {
+    const idx = headers.findIndex((h, i) => !used.has(i) && DESC_HEADER_RE.test(h)
+      && !(valuesFor(i).length && valuesFor(i).every(looksLikeIdOrTimestamp)))
+    if (idx !== -1) { mapping.description = idx; used.add(idx) }
+  }
   return mapping
 }
 
@@ -186,28 +221,60 @@ export function parseAmount(value) {
   return negative ? -n : n
 }
 
+// Bank narrations carry their own direction marker. Prefer it over an AI / CSV
+// type value: "UPI/DR/..." is an expense even if a parser guessed income.
+const DIRECTION_RULES = [
+  [/\b(?:upi|upv|upu|imps|neft|rtgs|ach)\s*\/?\s*(?:dr|debit)\b/i, 'expense'],
+  [/\b(?:upi|upv|upu|imps|neft|rtgs|ach)\s*\/?\s*(?:cr|credit)\b/i, 'income'],
+  [/\b(?:debit|debited|withdrawal|withdrawn|spent)\b/i, 'expense'],
+  [/\b(?:credit|credited|deposit|deposited|received)\b/i, 'income'],
+]
+
+export const directionFromDescription = (value) => {
+  const text = cleanText(value).slice(0, 80)
+  const hit = DIRECTION_RULES.find(([re]) => re.test(text))
+  return hit ? hit[1] : ''
+}
+
+// Transaction IDs and OCR'd timestamps are not usable payee descriptions.
+const HEX_ID = /^[0-9a-f]{12,}$/i
+const NUMERIC_ID = /^\d{6,}$/
+const TIMESTAMP_ONLY = /(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})[ T]\d{1,2}:\d{2}(?::\d{2})?/
+const NARRATION_MARKER = /\b(?:upi|upv|upu|neft|imps|rtgs|ach)(?:dr|cr)?\b|\*{4,}/i
+// OCR splits dates like "10/1 1/2026" and appends timestamps to reference codes.
+const DATE_FRAGMENT = /\d{1,4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,4}/g
+const TIME_FRAGMENT = /\b\d{1,2}:\d{2}(?::\d{2})?\b/g
+// Any long alphanumeric token containing a digit is an ID / reference code.
+const ID_FRAGMENT = /\b(?=[0-9a-z]*\d)[0-9a-z]{6,}\b/gi
+
+export const looksLikeIdOrTimestamp = (value) => {
+  const text = cleanText(value)
+  if (!text) return false
+  return HEX_ID.test(text) || NUMERIC_ID.test(text) || TIMESTAMP_ONLY.test(text)
+}
+
+// Header-only signal used by detectMapping; unchanged for CSV/XLSX files.
+export const hasNarrationMarker = (value) => NARRATION_MARKER.test(cleanText(value))
+
+// An OCR fragment is only a narration if it carries a payment-rail marker or
+// still reads like words after dates, times and ID-like tokens are removed.
+export const looksLikeNarration = (value) => {
+  const text = cleanText(value)
+  if (!text) return false
+  if (NARRATION_MARKER.test(text)) return true
+  const remainder = text
+    .replace(DATE_FRAGMENT, ' ')
+    .replace(TIME_FRAGMENT, ' ')
+    .replace(ID_FRAGMENT, ' ')
+  return /[A-Za-z]{3,}/.test(remainder)
+}
+
 export function parseType(value) {
   const t = cleanText(value).toLowerCase()
   if (!t) return ''
   if (/^(income|credit|cr|deposit|received|inflow|in|\+)$/.test(t)) return 'income'
   if (/^(expense|debit|dr|withdrawal|spent|outflow|out|payment|-)$/.test(t)) return 'expense'
-  return ''
-}
-
-// Cheap keyword auto-categorisation, used only when the file gives no category.
-const KEYWORDS = [
-  ['Salary', /salary|payroll/i],
-  ['Freelance', /freelance|invoice|client payment/i],
-  ['Food', /swiggy|zomato|restaurant|cafe|coffee|grocery|supermarket|bigbasket|blinkit|dinner|lunch|pizza|food/i],
-  ['Transport', /uber|ola\b|metro|fuel|petrol|diesel|taxi|cab|bus|train|irctc|flight|parking|toll/i],
-  ['Shopping', /amazon|flipkart|myntra|mall|shopping|store|clothes/i],
-  ['Bills', /electric|water bill|gas bill|internet|broadband|recharge|insurance|rent|bill|emi|loan/i],
-  ['Entertainment', /netflix|spotify|prime video|hotstar|movie|cinema|game|concert/i],
-]
-
-export const autoCategory = (description) => {
-  const hit = KEYWORDS.find(([, re]) => re.test(description || ''))
-  return hit ? hit[0] : ''
+  return directionFromDescription(t)
 }
 
 // ---------- row building + validation ----------
@@ -226,6 +293,7 @@ export function validateRow(row, ctx) {
   else if (!Number.isFinite(amount) || amount <= 0) errors.push('Invalid amount')
   if (!row.date) errors.push('Missing or invalid date')
   if (!['income', 'expense'].includes(row.type)) errors.push('Missing type')
+  else if (row.typeUnverified) warnings.push('Needs attention: confirm type')
   if (row.category && ctx.knownCategories && !ctx.knownCategories.has(row.category.toLowerCase())) {
     warnings.push('Unknown category')
   }
@@ -239,30 +307,48 @@ const finishRow = (draft, ctx) => {
   description = cleanText(description)
   category = cleanText(category)
   if (category && ctx.canonicalCategories) category = ctx.canonicalCategories.get(category.toLowerCase()) || category
-  if (!category || category.toLowerCase() === 'other') category = autoCategory(description) || 'Other'
-  if (!description) description = category !== 'Other' ? category : `Imported ${draft.type || 'transaction'}`
+  const payee = cleanDescription(description)
+  const ruleCategory = payee ? categorizeByRules(payee, draft.type) : ''
+  if (!category || category.toLowerCase() === 'other') category = ruleCategory || 'Other'
+  // Server/OCR rows keep a blanked description empty; CSV/XLSX keep their old
+  // fallback label so that path behaves exactly as before.
+  if (!description && !draft.keepEmptyDescription) description = category !== 'Other' ? category : `Imported ${draft.type || 'transaction'}`
+  if (!description && draft.keepEmptyDescription) category = 'Other'
   const row = validateRow({ ...draft, description: description.slice(0, 200), category: category.slice(0, 40) }, ctx)
   row.checked = row.errors.length === 0 && !row.duplicate
+  // Raw text is preserved for the review tooltip even when the input is blanked.
+  row.rawDescription = draft.rawDescription ?? row.description
+  row.payee = payee
+  row.suggestedCategory = category
+  row.categorySource = ruleCategory && category === ruleCategory ? 'rules' : null
   return row
 }
 
 export function buildRowsFromMatrix(rows, mapping, options, ctx) {
   const get = (r, field) => (mapping[field] == null ? '' : r[mapping[field]])
   return rows.map((r, i) => {
-    let amount = parseAmount(get(r, 'amount'))
-    let type = parseType(get(r, 'type'))
-
+    const description = get(r, 'description')
     const debit = parseAmount(get(r, 'debit'))
     const credit = parseAmount(get(r, 'credit'))
-    if (Number.isNaN(amount) && (Number.isFinite(debit) || Number.isFinite(credit))) {
-      if (Number.isFinite(debit) && debit !== 0) { amount = Math.abs(debit); type = 'expense' }
-      else if (Number.isFinite(credit) && credit !== 0) { amount = Math.abs(credit); type = 'income' }
-    } else if (Number.isFinite(amount) && !type) {
-      if (options.defaultType === 'sign') type = amount < 0 ? 'expense' : 'income'
-      else type = options.defaultType
+    let amount = parseAmount(get(r, 'amount'))
+
+    // Explicit Type / Debit / Credit columns are the strongest signal.
+    let type = parseType(get(r, 'type'))
+    if (!type && Number.isFinite(debit) && debit !== 0) type = 'expense'
+    if (!type && Number.isFinite(credit) && credit !== 0) type = 'income'
+
+    if (Number.isNaN(amount)) {
+      if (Number.isFinite(debit) && debit !== 0) amount = Math.abs(debit)
+      else if (Number.isFinite(credit) && credit !== 0) amount = Math.abs(credit)
     }
+
+    // The bank's DR/CR marker beats a guessed type and beats a positive amount.
+    if (!type) type = directionFromDescription(description)
+    if (!type && options.defaultType === 'sign' && Number.isFinite(amount) && amount < 0) type = 'expense'
+    // A user-chosen default is deliberate; "unknown" (and a positive amount
+    // under "sign") leaves the type empty so validateRow flags the row.
+    if (!type && (options.defaultType === 'expense' || options.defaultType === 'income')) type = options.defaultType
     if (Number.isFinite(amount)) amount = Math.abs(amount)
-    if (!type && options.defaultType !== 'sign') type = options.defaultType
 
     return finishRow({
       key: `r${(rowSeq += 1)}`,
@@ -271,20 +357,32 @@ export function buildRowsFromMatrix(rows, mapping, options, ctx) {
       amount: Number.isFinite(amount) ? String(amount) : '',
       type,
       category: get(r, 'category'),
-      description: get(r, 'description'),
+      description,
     }, ctx)
   })
 }
 
 // Rows from the server parser (PDF / image statements) are already structured.
+// AI type guesses are unverified, so a DR/CR narration always wins; with no
+// marker the row stays untyped and lands in "Needs attention".
 export function buildRowsFromServer(list, ctx) {
-  return list.map((r, i) => finishRow({
-    key: `r${(rowSeq += 1)}`,
-    line: i + 1,
-    date: parseDate(r.date),
-    amount: r.amount === '' || r.amount == null ? '' : String(r.amount),
-    type: r.type === 'income' ? 'income' : 'expense',
-    category: r.category,
-    description: r.description,
-  }, ctx))
+  return list.map((r, i) => {
+    const original = cleanText(r.description)
+    const usable = looksLikeNarration(original)
+    const markerType = directionFromDescription(original)
+    const type = markerType || parseType(r.type)
+    return finishRow({
+      key: `r${(rowSeq += 1)}`,
+      line: i + 1,
+      date: parseDate(r.date),
+      amount: r.amount === '' || r.amount == null ? '' : String(r.amount),
+      type,
+      // Only the bank's DR/CR marker is verified; AI/default types need a look.
+      typeUnverified: Boolean(type) && !markerType,
+      keepEmptyDescription: !usable,
+      rawDescription: original,
+      category: r.category,
+      description: usable ? original : '',
+    }, ctx)
+  })
 }

@@ -14,6 +14,8 @@ app.use('/api/auth', require('./routes/auth'));
 app.use('/api/transactions', require('./routes/transactions'));
 app.use('/api/import', require('./routes/import'));
 app.use('/api/categories', require('./routes/categories'));
+app.use('/api/payee-categories', require('./routes/payeeCategories'));
+app.use('/api/ml', require('./routes/ml'));
 app.use('/api/conversations', require('./routes/conversations'));
 app.use('/api/chat', require('./routes/chat'));
 app.use('/api/videos', require('./routes/videos'));
